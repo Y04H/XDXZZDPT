@@ -49,7 +49,7 @@ ADB = "adb.exe"        # 与脚本同目录就写 adb.exe；否则写全路径
 ADB_SERIAL = ""        # 多设备时才填
 REF_PATH = "ref.png"   # 完成预览图（整张截图也行，会自动裁木框）
 DEBUG_DIR = "debug"
-GRID_N = 8            # 棋盘 N×N 格；S=16(4×4) M=32 L=64(8×8) XL=100(10×10)
+GRID_N = 6            # 棋盘 N×N 格；S=16(4×4) M=32 L=64(8×8) XL=100(10×10)，也可用 --N 覆盖
 SWIPE_MS = 400         # 拖动时长(ms)，拖不动就加到 600
 SETTLE_SEC = 1.4       # 每次放下后等吸附
 MIN_SCORE = 0.42       # 综合置信下限；拿不准先跑 --dry 看分数分布
@@ -58,11 +58,13 @@ MAX_FAIL = 3           # 同一块碎片连续失败几次就换下一块
 MAX_ROUNDS = 80
 PANEL_RECT = None                # 手工校准 (x,y,w,h) 归一化；None=自动找木框
 TRAY_RECT = None
-TRAY_RECT_FALLBACK = [0.185, 0.775, 0.650, 0.215]   # 托盘搜索带归一化(含上下余量)；可用 calibrate.py 调
+TRAY_RECT_FALLBACK = [0.05, 0.84, 0.90, 0.13]   # 托盘搜索带归一化(含上下余量)；可用 calibrate.py 调
 MIN_MARGIN = 0.030       # 第一名须领先第二名这么多，否则视为"认不准"
 CORNER_SCALE = 70.0              # 四角颜色距离归一化尺度（越大越宽松）
 ASSIGN_MIN_PIECES = 2      # 托盘至少几片才启用全局唯一分配
 ASSIGN_MIN_GAP = 0.020     # 全局推荐格须高出候选次优格的分差，否则不强制采用
+EMPTY_CONFIRM_FRAMES = 3    # 托盘检测连续这么多帧都为0才判空；单帧漏检/碎片悬半空不退出
+EMPTY_RETRY_DELAY = 0.8    # 判空确认时每次重截前等待秒数（让悬着的碎片落回/放下）
 # =================================================================
 # 可变状态（替代原来的 globals() 偏移 hack）
 STATE = {"offset_x": 0, "offset_y": 0, "panel_base": None}
@@ -190,21 +192,16 @@ def load_art(path=REF_PATH):
 
 # ----------------------------- 碎片 -----------------------------
 def tray_pieces(frame, tray_rect, debug=False):
-    """托盘碎片检测（v2）。
+    """托盘碎片检测（v3：饱和度列投影，适配浅色碎片 / 横屏）。
 
-    旧版为何在你这张截图上返回 0 块：碎片坐在【半透明玻璃托架】上，
-    托架亮度 85~170、饱和度低，而碎片本身既有深灰(熊猫黑)又有暗绿，
-    用"亮块/彩色块"找碎片会把整条托架连成一片，再被面积规则全部滤掉。
+    旧版为何在横屏浅色碎片上返回 0：碎片坐在灰色玻璃托架上，颜色很浅
+    （蓝天 / 草坡 / 白云），旧掩码 (S>55)|(V<88)|(V>172) 抓不住；旧行带还会
+    被棋盘下沿那条高占比带抢走，列剖面在错误行带内找不到段。
 
-    新版三步（都能在真实截图上复现）：
-      1) "像碎片"像素 = 饱和度>55（彩色）或 亮度<88（深色本体）或 >172（亮奶油）
-      2) 行方向找"碎片与背景混合"的行带：带内该像素占比 0.15~0.72。
-         带外要么几乎全是暗背景(≈0.95)，要么全是干净玻璃(≈0.01)，都排掉。
-      3) 列方向在这条行带内做剖面，占比>0.5 的连续段就是碎片；间隔<30px 的
-         相邻段合并（一块碎片中部的凹槽会把它切成两半），再按宽度 55~155 过滤。
-      碎片框：水平取该段范围；竖直取"行带下沿"为碎片底、向上一个碎片高度
-        （本游戏实测行距≈229px，碎片≈105px）。注意不能像旧版那样把行带
-        中心当碎片中心——那会整体偏低约 1/4 格，切进去的其实是碎片下半截。
+    v3：灰托架饱和度很低(S≈20)，彩色碎片饱和度明显更高(S≈70+)。
+      1) 掩码 = S>45(彩色) 或 V<88(深色本体) 或 V>185(亮白云块)；
+      2) 在托盘窗口内做列方向投影，平滑后取连续高占比列段，近邻合并、按段宽过滤；
+      3) 每段中心为抓取点，垂直取段内掩码像素中值位置。
     """
     H, W = frame.shape[:2]
     x, y, w, h = norm_to_px(tray_rect, frame.shape)
@@ -212,48 +209,29 @@ def tray_pieces(frame, tray_rect, debug=False):
     x1, y1 = min(W, x + w), min(H, y + h)
     if x1 - x0 < 50 or y1 - y0 < 50:
         return []
-    roi = frame[y0:y1, x0:x1]
 
-    # "像碎片"掩码在全图上算，后面直接用绝对坐标取，避免越界
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     S = hsv[:, :, 1].astype(np.int16)
     V = hsv[:, :, 2].astype(np.int16)
-    pl_full = ((S > 55) | (V < 88) | (V > 172)).astype(np.uint8)
-    pl = pl_full[y0:y1, x0:x1]
+    # 灰托架 S低、V中，被排除；彩色碎片 S高，深色/亮白云另作补充
+    mask = ((S > 45) | (V < 88) | (V > 185)).astype(np.uint8)
+    roi_m = mask[y0:y1, x0:x1]
 
     if debug:
-        save("tray_mask.png", (pl * 255).astype(np.uint8))
+        save("tray_mask.png", (roi_m * 255).astype(np.uint8))
 
-    # ---- 2) 行带 ----
-    rowfrac = pl.mean(axis=1)
-    bands, st = [], None
-    for i, v in enumerate(rowfrac):
-        mixed = 0.15 < v < 0.72
-        if mixed and st is None:
-            st = i
-        elif not mixed and st is not None:
-            if i - st >= 35:
-                bands.append((st, i))
-            st = None
-    if st is not None and len(rowfrac) - st >= 35:
-        bands.append((st, len(rowfrac)))
-    if not bands:
-        bands = [(int(len(rowfrac) * 0.45), int(len(rowfrac) * 0.78))]
-    a, b = max(bands, key=lambda t: t[1] - t[0])
-    ya, yb = y0 + a, y0 + b
-
-    # ---- 3) 列剖面 ----
-    prof = pl[a:b, :].mean(axis=0)
-    sp = np.convolve(prof, np.ones(11) / 11.0, mode="same")
+    # 列方向投影：碎片横向排成一排，连续彩色列即为一块
+    col = roi_m.mean(axis=0)
+    sp = np.convolve(col, np.ones(9) / 9.0, mode="same")
     runs, st = [], None
     for i, v in enumerate(sp):
-        if v > 0.5 and st is None:
+        if v > 0.10 and st is None:
             st = i
-        elif v <= 0.5 and st is not None:
-            if i - st >= 25:
+        elif v <= 0.10 and st is not None:
+            if i - st >= 20:
                 runs.append((x0 + st, x0 + i))
             st = None
-    if st is not None and len(sp) - st >= 25:
+    if st is not None and len(sp) - st >= 20:
         runs.append((x0 + st, x0 + len(sp)))
 
     merged = []
@@ -261,42 +239,42 @@ def tray_pieces(frame, tray_rect, debug=False):
         if merged and r[0] - merged[-1][1] < 30:
             merged[-1] = (merged[-1][0], r[1])
         else:
-            merged.append((r[0], r[1]))
-    merged = [(u, v) for u, v in merged if 55 <= v - u <= 155]
+            merged.append(r)
+    merged = [(u, v) for u, v in merged if 40 <= v - u <= 220]
     if not merged:
         return []
 
-    centers = [(u + v) / 2.0 for u, v in merged]
-    pitch = float(np.median(np.diff(centers))) if len(centers) > 1 else 229.0
-    half = int(round(pitch * 0.240))
-    y_bottom = min(H, yb + 2)                 # 碎片的"底"落在行带下沿
-    size_y = int(round(pitch * 0.460))        # 碎片高度
-
     out = []
-    for (u, v) in merged:
-        cx = int((u + v) / 2)
-        bx0, bx1 = max(0, cx - half), min(W, cx + half)
-        by0, by1 = max(0, y_bottom - size_y), min(H, y_bottom)
-        if bx1 - bx0 < 30 or by1 - by0 < 30:
+    for u, v in merged:
+        sub = mask[y0:y1, u:v]
+        ys, _ = np.where(sub > 0)
+        if len(ys) >= 5:
+            gy0, gy1 = int(ys.min()) + y0, int(ys.max()) + y0
+            cy = (gy0 + gy1) / 2.0
+        else:
+            cy = (y0 + y1) / 2.0
+        cx = (u + v) / 2.0
+        half_x = int((v - u) / 2) + 6
+        bx0 = max(0, int(cx - half_x)); bx1 = min(W, int(cx + half_x))
+        bh = max(40, int((v - u) * 0.9))
+        by0 = max(0, int(cy - bh // 2)); by1 = min(H, int(cy + bh // 2))
+        if bx1 - bx0 < 20 or by1 - by0 < 20:
             continue
         crop = frame[by0:by1, bx0:bx1].copy()
-        m = (pl_full[by0:by1, bx0:bx1] * 255).astype(np.uint8)
-        if m.size:
-            m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
-            nn, lab, stats, _ = cv2.connectedComponentsWithStats(m, 8)
-            if nn > 1:
-                k = 1 + int(np.argmax(stats[1:, 4]))
-                keep = (lab == k).astype(np.uint8) * 255
-                if keep.sum() > 0:
-                    m = keep
-        else:
-            m = np.zeros(crop.shape[:2], np.uint8)
+        m = mask[by0:by1, bx0:bx1] * 255
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+        nn, lab, stats, _ = cv2.connectedComponentsWithStats(m, 8)
+        if nn > 1:
+            k = 1 + int(np.argmax(stats[1:, 4]))
+            keep = (lab == k).astype(np.uint8) * 255
+            if keep.sum() > 0:
+                m = keep
         out.append({
-            "cx": float(cx), "cy": float((by0 + by1) / 2),
-            "grab": (float(cx), float((by0 + by1) / 2)),
+            "cx": float(cx), "cy": float(cy),
+            "grab": (float(cx), float(cy)),
             "crop": crop, "mask": m,
-            "sig": cv2.cvtColor(cv2.resize(crop, (8, 8)), cv2.COLOR_BGR2RGB
-                                ).reshape(-1).astype(np.int16),
+            "sig": cv2.cvtColor(cv2.resize(crop, (8, 8)), cv2.COLOR_BGR2RGB)
+                    .reshape(-1).astype(np.int16),
         })
     return out
 
@@ -749,13 +727,30 @@ def main(dry=False, debug=False, image=None, ref=REF_PATH, detect=False):
         pieces = tray_pieces(frame, TRAY_RECT or TRAY_RECT_FALLBACK, debug)
         n_pieces = len(pieces)
         if n_pieces == 0:
-            if placed_ok == 0 and k == 0:
-                print("[!] 托盘检测到 0 块碎片（不是真的空）。")
-                print("    请运行 python calibrate.py 框准【底部托盘条】，把 TRAY_RECT 填进配置；")
-                print("    或检查 --debug 里的 debug/tray_mask.png 看检测窗口对不对。")
-            else:
-                print("[*] 托盘空了，全部放完。")
-            break
+            # 单帧漏检很常见：行带/列剖面阈值抖动、碎片刚被抓起悬在半空、
+            # 窗口没盖住剩余碎片。连续多帧都为0才认定托盘真的空，期间重截确认。
+            confirmed_empty = True
+            for _ in range(EMPTY_CONFIRM_FRAMES):
+                time.sleep(EMPTY_RETRY_DELAY)
+                f2 = screencap()
+                if f2 is None:
+                    continue
+                p2 = tray_pieces(f2, TRAY_RECT or TRAY_RECT_FALLBACK, debug)
+                if len(p2) > 0:
+                    frame, pieces, n_pieces = f2, p2, len(p2)
+                    confirmed_empty = False
+                    break
+            if confirmed_empty:
+                if placed_ok == 0 and k == 0:
+                    print("[!] 托盘检测到 0 块碎片（不是真的空）。")
+                    print("    请运行 python calibrate.py 框准【底部托盘条】，把 TRAY_RECT 填进配置；")
+                    print("    或检查 --debug 里的 debug/tray_mask.png 看检测窗口对不对。")
+                else:
+                    print("[*] 托盘已连续多帧为空，全部放完。")
+                    print("    若底部明明还有碎片没被拖走：说明托盘窗口没盖住剩余碎片，")
+                    print("    跑 python auto_puzzle.py --detect --debug 看 debug/detect_result.png 的碎片框，")
+                    print("    或用 --tray x,y,w,h 归一化重新框住整排碎片后再跑。")
+                break
 
         # 核对上一轮
         if pending is not None and k > 0:
