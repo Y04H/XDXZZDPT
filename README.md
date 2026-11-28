@@ -1,5 +1,5 @@
 # XDXZZDPT
-心动小镇自动拼拼图
+心动小镇Heartopia自动拼拼图
 
 通过python和adb
 
